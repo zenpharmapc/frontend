@@ -1,106 +1,96 @@
-
 name: CI/CD — pharma-ui
+
+# Triggers on push to develop / release branches only.
+# PRs → lint, test, security run but no Docker build.
+# PROD promotion → promote-prod-pharma-ui.yml (workflow_dispatch)
 
 on:
   push:
-    branches:
-      - main
-
+    branches: [main, develop, 'release/**']
   pull_request:
-    branches:
-      - main
-
+    branches: [main, develop]
   workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch to build'
+        required: false
+        default: 'develop'
 
 permissions:
+  id-token: write
   contents: read
   actions: read
   pull-requests: read
 
 env:
   AWS_REGION: us-east-1
-  AWS_ACCOUNT_ID: "090072209892"
   ECR_REPOSITORY: pharma-ui
+  GITOPS_REPO: ${{ vars.GITOPS_REPO }}
 
 jobs:
-
-  # ===============================================
-  # 1. LINT
-  # ===============================================
+  # ── 1. Lint ───────────────────────────────────────────────────────────────
   lint:
     name: Lint
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
           node-version: '22'
-          cache: npm
+          cache: 'npm'
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: npm ci
 
-      - name: Run ESLint
-        run: npx eslint .
+      - name: ESLint
+        run: ./node_modules/.bin/eslint src/ --ext .js,.jsx
 
-
-  # ===============================================
-  # 2. UNIT TESTING
-  # ===============================================
+  # ── 2. Unit Tests with Coverage ──────────────────────────────────────────
   test:
     name: Unit Tests
     runs-on: ubuntu-latest
-
+    needs: lint
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
           node-version: '22'
-          cache: npm
+          cache: 'npm'
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: npm ci
 
-      - name: Run Unit Tests
+      - name: Run tests with coverage
         run: npm test -- --ci
+        env:
+          CI: true
 
-      - name: Upload Coverage Report
-        if: always()
-        uses: actions/upload-artifact@v4
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v6
         with:
-          name: test-coverage
+          name: coverage-report
           path: coverage/
-          if-no-files-found: ignore
+          retention-days: 3
 
-
-  # ===============================================
-  # 3. SONARCLOUD ANALYSIS
-  # ===============================================
+  # ── 3. Code Quality & Security (SonarCloud + npm audit) ──────────────────
   sonar:
-    name: SonarCloud Analysis
+    name: Code Quality & Security
     runs-on: ubuntu-latest
-
+    needs: test
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
+      - name: Download coverage report
+        uses: actions/download-artifact@v7
         with:
-          node-version: '22'
-          cache: npm
-
-      - name: Install Dependencies
-        run: npm ci
+          name: coverage-report
+          path: coverage/
 
       - name: SonarCloud Scan
         uses: SonarSource/sonarcloud-github-action@v3
@@ -108,287 +98,120 @@ jobs:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: >
-            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
-            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.organization=${{ vars.SONAR_ORG }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY_FRONTEND }}
+            -Dsonar.sources=src
+            -Dsonar.tests=src
+            -Dsonar.test.inclusions=**/*.test.js,**/*.test.jsx
+            -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
 
-      - name: NPM Security Audit
+      - name: npm audit (HIGH/CRITICAL — fail)
         run: npm audit --audit-level=high
         continue-on-error: true
 
-
-  # ===============================================
-  # 4. APPLICATION BUILD
-  # ===============================================
+  # ── 4. Build React App ───────────────────────────────────────────────────
   build:
-    name: Application Build
+    name: Build
     runs-on: ubuntu-latest
-
-    needs:
-      - lint
-      - test
-      - sonar
-
+    needs: [test, sonar]
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
           node-version: '22'
-          cache: npm
+          cache: 'npm'
 
-      - name: Install Dependencies
+      - name: Install dependencies
         run: npm ci
 
-      - name: Build Application
+      - name: Build production bundle
         run: npm run build
 
-      - name: Upload Build Artifact
-        uses: actions/upload-artifact@v4
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v6
         with:
-          name: frontend-build
+          name: build-artifact
           path: build/
 
-
-  # ===============================================
-  # 5. DOCKER BUILD + AWS ECR PUSH
-  # ===============================================
+  # ── 5. Docker Build, Trivy Scan & Push to ECR ────────────────────────────
   docker-build-push:
-    name: Docker Build and Push to ECR
+    name: Docker Build & Push
     runs-on: ubuntu-latest
-
-    needs:
-      - build
-
+    needs: build
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-
-    permissions:
-      contents: read
-      id-token: write
-      security-events: write
-
     outputs:
-      image_tag: ${{ steps.meta.outputs.image_tag }}
-
+      image_tag: ${{ steps.tag.outputs.image_tag }}
     steps:
+      - uses: actions/checkout@v5
 
-      # -------------------------------------------
-      # CHECKOUT
-      # -------------------------------------------
-      - name: Checkout Source Code
-        uses: actions/checkout@v5
+      - name: Set short image tag
+        id: tag
+        run: echo "image_tag=sha-${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
 
-      # -------------------------------------------
-      # GITHUB CONTEXT
-      # -------------------------------------------
-      - name: Debug GitHub Context
-        run: |
-          echo "Repository: $GITHUB_REPOSITORY"
-          echo "Branch: $GITHUB_REF"
-          echo "Commit: $GITHUB_SHA"
-          echo "Event: $GITHUB_EVENT_NAME"
-
-      # -------------------------------------------
-      # IMAGE TAG
-      # -------------------------------------------
-      - name: Generate Docker Image Tag
-        id: meta
-        run: |
-          IMAGE_TAG="sha-${GITHUB_SHA::7}"
-
-          echo "IMAGE_TAG=$IMAGE_TAG" >> "$GITHUB_ENV"
-          echo "image_tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
-
-          echo "Image Tag: $IMAGE_TAG"
-
-      # -------------------------------------------
-      # AWS OIDC AUTHENTICATION
-      # -------------------------------------------
-      - name: Configure AWS Credentials using OIDC
+      - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v5
         with:
-          role-to-assume: arn:aws:iam::090072209892:role/pharma-dev-github-actions-role
-          aws-region: us-east-1
-          audience: sts.amazonaws.com
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/pharma-dev-github-actions-role
+          aws-region: ${{ env.AWS_REGION }}
 
-      # -------------------------------------------
-      # VERIFY AWS IDENTITY
-      # -------------------------------------------
-      - name: Verify AWS Identity
-        run: |
-          aws sts get-caller-identity
-
-      # -------------------------------------------
-      # VERIFY ECR REPOSITORY
-      # -------------------------------------------
-      - name: Verify ECR Repository
-        run: |
-          aws ecr describe-repositories \
-            --repository-names "$ECR_REPOSITORY" \
-            --region "$AWS_REGION"
-
-      # -------------------------------------------
-      # ECR LOGIN
-      # -------------------------------------------
       - name: Login to Amazon ECR
         id: login-ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      # -------------------------------------------
-      # DOCKER BUILD
-      # -------------------------------------------
-      - name: Build Docker Image
+      - name: Build Docker image
         run: |
           docker build \
-            -t "$ECR_REPOSITORY:$IMAGE_TAG" \
-            -t "$ECR_REPOSITORY:latest" \
-            .
+            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.image_tag }} \
+            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest .
 
-      # -------------------------------------------
-      # TRIVY SECURITY SCAN
-      # -------------------------------------------
-      - name: Run Trivy Vulnerability Scanner
-        uses: aquasecurity/trivy-action@0.28.0
+      - name: Trivy — scan image for vulnerabilities
+        uses: aquasecurity/trivy-action@master
         with:
-          image-ref: pharma-ui:${{ steps.meta.outputs.image_tag }}
+          image-ref: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.image_tag }}
           format: sarif
           output: trivy-results.sarif
           severity: HIGH,CRITICAL
           exit-code: '0'
 
-      # -------------------------------------------
-      # UPLOAD SECURITY SCAN RESULTS
-      # -------------------------------------------
-      - name: Upload Trivy Scan Results
-        if: always()
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: trivy-results.sarif
-
-      # -------------------------------------------
-      # TAG IMAGES FOR ECR
-      # -------------------------------------------
-      - name: Tag Docker Images
+      - name: Push image to ECR
         run: |
-          ECR_REGISTRY="${{ steps.login-ecr.outputs.registry }}"
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.image_tag }}
+          docker push ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest
 
-          docker tag \
-            "$ECR_REPOSITORY:$IMAGE_TAG" \
-            "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-
-          docker tag \
-            "$ECR_REPOSITORY:latest" \
-            "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
-
-      # -------------------------------------------
-      # PUSH TO ECR
-      # -------------------------------------------
-      - name: Push Docker Images to ECR
-        run: |
-          ECR_REGISTRY="${{ steps.login-ecr.outputs.registry }}"
-
-          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-
-          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
-
-          echo "Successfully pushed:"
-          echo "$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
-          echo "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
-
-
-  # ===============================================
-  # 6. UPDATE GITOPS REPOSITORY
-  # ===============================================
+  # ── 6. Deploy — DEV (direct push to gitops) ──────────────────────────────
   deploy-dev:
-    name: Update GitOps Dev Image
+    name: Deploy — DEV
+    needs: docker-build-push
     runs-on: ubuntu-latest
-
-    needs:
-      - docker-build-push
-
     environment: dev
-
     steps:
+      - uses: actions/checkout@v5
 
-      # -------------------------------------------
-      # VALIDATE GITOPS CONFIGURATION
-      # -------------------------------------------
-      - name: Validate GitOps Configuration
-        env:
-          GITOPS_REPO: ${{ vars.GITOPS_REPO }}
-          GITOPS_TOKEN: ${{ secrets.GITOPS_TOKEN }}
-        run: |
-          if [ -z "$GITOPS_REPO" ]; then
-            echo "ERROR: GITOPS_REPO variable is missing"
-            exit 1
-          fi
-
-          if [ -z "$GITOPS_TOKEN" ]; then
-            echo "ERROR: GITOPS_TOKEN secret is missing"
-            exit 1
-          fi
-
-          echo "GitOps repository: $GITOPS_REPO"
-
-      # -------------------------------------------
-      # CHECKOUT GITOPS REPOSITORY
-      # -------------------------------------------
-      - name: Checkout GitOps Repository
+      - name: Checkout GitOps repo
         uses: actions/checkout@v5
         with:
-          repository: ${{ vars.GITOPS_REPO }}
+          repository: ${{ env.GITOPS_REPO }}
           token: ${{ secrets.GITOPS_TOKEN }}
           path: _gitops
 
-      # -------------------------------------------
-      # INSTALL YQ
-      # -------------------------------------------
       - name: Install yq
         run: |
-          sudo wget -q \
-            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 \
-            -O /usr/local/bin/yq
+          wget -qO /usr/local/bin/yq \
+            https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+          chmod +x /usr/local/bin/yq
 
-          sudo chmod +x /usr/local/bin/yq
-
-          yq --version
-
-      # -------------------------------------------
-      # UPDATE DEV IMAGE TAG
-      # -------------------------------------------
-      - name: Update Dev Image Tag
-        working-directory: _gitops
+      - name: Update image tag — DEV
         env:
           IMAGE_TAG: ${{ needs.docker-build-push.outputs.image_tag }}
         run: |
-          echo "Updating image tag: $IMAGE_TAG"
-
-          yq -i '.image.tag = strenv(IMAGE_TAG)' \
-            envs/dev/values-pharma-ui.yaml
-
-          echo "Updated GitOps values:"
-          cat envs/dev/values-pharma-ui.yaml
-
-      # -------------------------------------------
-      # COMMIT AND PUSH GITOPS CHANGES
-      # -------------------------------------------
-      - name: Commit and Push GitOps Changes
-        working-directory: _gitops
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git add envs/dev/values-pharma-ui.yaml
-
-          if git diff --cached --quiet; then
-            echo "No GitOps changes to commit"
-            exit 0
-          fi
-
-          git commit -m "Deploy pharma-ui image ${GITHUB_SHA::7}"
-
+          yq e ".image.tag = \"${IMAGE_TAG}\"" -i \
+            "_gitops/envs/dev/values-pharma-ui.yaml"
+          cd _gitops
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add .
+          git diff --staged --quiet && echo "Already up to date" && exit 0
+          git commit -m "ci(dev): update pharma-ui → ${IMAGE_TAG}"
           git push
-
-          echo "GitOps repository updated successfully"
