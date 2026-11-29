@@ -11,14 +11,10 @@ on:
       - main
 
   workflow_dispatch:
-    inputs:
-      ref:
-        description: 'Branch to build'
-        required: false
-        default: 'main'
 
+# Minimum permissions at workflow level.
+# OIDC permission is granted only to docker-build-push job.
 permissions:
-  id-token: write
   contents: read
   actions: read
   pull-requests: read
@@ -36,7 +32,8 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout frontend repository
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
@@ -58,7 +55,8 @@ jobs:
     needs: lint
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout frontend repository
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
@@ -89,7 +87,8 @@ jobs:
     needs: test
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout frontend repository
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -124,7 +123,8 @@ jobs:
     needs: [test, sonar]
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout frontend repository
+        uses: actions/checkout@v5
 
       - name: Setup Node.js
         uses: actions/setup-node@v5
@@ -163,18 +163,20 @@ jobs:
       image_tag: ${{ steps.tag.outputs.image_tag }}
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout frontend repository
+        uses: actions/checkout@v5
 
-      # OIDC DEBUG
+      # DEBUG GITHUB OIDC CONTEXT
       - name: Debug GitHub OIDC Context
         run: |
-          echo "Repository : ${{ github.repository }}"
-          echo "Branch Ref : ${{ github.ref }}"
-          echo "Event      : ${{ github.event_name }}"
-          echo "Actor      : ${{ github.actor }}"
-          echo "Workflow   : ${{ github.workflow }}"
-          echo "Commit SHA : ${{ github.sha }}"
+          echo "Repository : ${GITHUB_REPOSITORY}"
+          echo "Branch Ref : ${GITHUB_REF}"
+          echo "Event      : ${GITHUB_EVENT_NAME}"
+          echo "Actor      : ${GITHUB_ACTOR}"
+          echo "Workflow   : ${GITHUB_WORKFLOW}"
+          echo "Commit SHA : ${GITHUB_SHA}"
 
+      # IMAGE TAG
       - name: Set short image tag
         id: tag
         run: |
@@ -187,7 +189,7 @@ jobs:
         id: aws-credentials
         uses: aws-actions/configure-aws-credentials@v5
         with:
-          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/pharma-dev-github-actions-role
+          role-to-assume: arn:aws:iam::090072209892:role/pharma-dev-github-actions-role
           aws-region: ${{ env.AWS_REGION }}
           audience: sts.amazonaws.com
           output-env-credentials: true
@@ -197,9 +199,8 @@ jobs:
         run: |
           echo "Checking AWS Identity..."
           aws sts get-caller-identity
-          echo "AWS identity verification successful"
 
-      # VERIFY ECR
+      # VERIFY ECR REPOSITORY
       - name: Verify ECR Repository
         run: |
           aws ecr describe-repositories \
@@ -214,11 +215,13 @@ jobs:
       # DOCKER BUILD
       - name: Build Docker image
         run: |
-          docker build \
-            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ steps.tag.outputs.image_tag }} \
-            -t ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:latest .
+          IMAGE="${{ steps.login-ecr.outputs.registry }}/${ECR_REPOSITORY}"
 
-      # TRIVY SCAN
+          docker build \
+            -t "${IMAGE}:${{ steps.tag.outputs.image_tag }}" \
+            -t "${IMAGE}:latest" .
+
+      # TRIVY SECURITY SCAN
       - name: Trivy — scan image for vulnerabilities
         uses: aquasecurity/trivy-action@master
         with:
@@ -231,7 +234,7 @@ jobs:
       # PUSH TO ECR
       - name: Push image to ECR
         run: |
-          IMAGE="${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}"
+          IMAGE="${{ steps.login-ecr.outputs.registry }}/${ECR_REPOSITORY}"
 
           docker push "${IMAGE}:${{ steps.tag.outputs.image_tag }}"
           docker push "${IMAGE}:latest"
@@ -251,8 +254,10 @@ jobs:
       contents: read
 
     steps:
-      - uses: actions/checkout@v5
+      - name: Checkout frontend repository
+        uses: actions/checkout@v5
 
+      # VALIDATE GITOPS CONFIGURATION
       - name: Validate GitOps Configuration
         env:
           GITOPS_TOKEN: ${{ secrets.GITOPS_TOKEN }}
@@ -269,6 +274,7 @@ jobs:
             exit 1
           fi
 
+      # CHECKOUT GITOPS REPOSITORY
       - name: Checkout GitOps repo
         uses: actions/checkout@v5
         with:
@@ -276,13 +282,16 @@ jobs:
           token: ${{ secrets.GITOPS_TOKEN }}
           path: _gitops
 
+      # INSTALL YQ
       - name: Install yq
         run: |
           wget -qO /usr/local/bin/yq \
             https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+
           chmod +x /usr/local/bin/yq
           yq --version
 
+      # UPDATE IMAGE TAG IN GITOPS
       - name: Update image tag — DEV
         env:
           IMAGE_TAG: ${{ needs.docker-build-push.outputs.image_tag }}
